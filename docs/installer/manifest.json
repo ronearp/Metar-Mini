@@ -1,13 +1,13 @@
 {
   "name": "METAR Mini",
-  "version": "4.5",
+  "version": "4.6",
   "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP32",
       "parts": [
         {
-          "path": "metar-mini-v4.5.bin",
+          "path": "metar-mini-v4.6.bin",
           "offset": 0
         }
       ]

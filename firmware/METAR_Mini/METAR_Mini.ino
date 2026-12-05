@@ -13,8 +13,37 @@
 #include <math.h>
 
 // =====================================================
-// METAR WEATHER STATION v4.5
+// METAR WEATHER STATION v4.6
 // ESP32-2432S028 / Cheap Yellow Display
+//
+// Ron Earp and ChatGPT, with contributions by Chip Flemming.
+//
+// NEW IN v4.6
+// - Repeated airport rotation slots share METARs and runway data.
+// - Estimated density altitude from METAR station elevation and weather.
+// - Manual/automatic backlight, light/dark background, and daily sleep schedule.
+// - Setup page checkbox to invert the display colors.
+//   The screen flips as soon as the box is tapped;
+//   Save and Restart keeps the setting.
+// - METAR refresh is now really 5 minutes (was 4:10)
+// - Best-headwind runway is never dropped when the
+//   runway row is full
+// - NOAA "204 No Content" (no recent METAR) is no
+//   longer treated as a failed download
+// - If Wi-Fi fails at power-up, the setup portal
+//   restarts and retries Wi-Fi after 5 idle minutes
+// - Runway download: forces HTTP/1.0 (no chunked
+//   encoding), reads in blocks, shows progress
+// - Runways with no heading in the database use the
+//   runway number x 10 as an approximate heading
+// - Runway cache refreshes automatically every 28 days
+// - One shared rule for W13/KW13 identifier matching
+// - VFR banner uses deep forest green
+// - Wind direction shown with 3 digits (050, not 50)
+//
+// NEW IN v4.5.1
+// - Doesn't invert the display for those displays that don't need it
+// - Changed the runway database retry interval to 24 hours, 'cuz LARGE FILE
 //
 // NEW IN v4.5
 // - Darker VFR category green (#008F32)
@@ -49,10 +78,20 @@
 #define MAX_RUNWAY_ENDS 16
 #define METAR_BATCH_SIZE 5
 
-const unsigned long REFRESH_MS = 300000UL;
-const unsigned long RETRY_MS = 30000UL;
-const unsigned long WIFI_RETRY_MS = 15000UL;
-const unsigned long RUNWAY_RETRY_MS = 3600000UL;
+const unsigned long REFRESH_MS = 5UL * 60 * 1000;
+const unsigned long RETRY_MS = 30UL * 1000;
+const unsigned long WIFI_RETRY_MS = 15UL * 1000;
+const unsigned long RUNWAY_RETRY_MS = 24UL * 60 * 60 * 1000;
+
+// Full runway-cache refresh interval (seconds of real time).
+const unsigned long RUNWAY_REFRESH_SECONDS = 28UL * 24 * 60 * 60;
+
+// Setup portal opened because Wi-Fi failed at power-up:
+// restart and retry Wi-Fi after this much inactivity.
+const unsigned long SETUP_IDLE_NO_CLIENT_MS = 5UL * 60 * 1000;
+const unsigned long SETUP_IDLE_WITH_CLIENT_MS = 15UL * 60 * 1000;
+
+const char* VERSION_TEXT = "4.6";
 
 const char* AP_NAME = "METAR-Setup";
 
@@ -60,11 +99,14 @@ const char* RUNWAY_URL =
   "https://davidmegginson.github.io/"
   "ourairports-data/runways.csv";
 
-const uint16_t BG = TFT_BLACK;  // Pure black for clearer MVFR banner contrast
-const uint16_t FG = TFT_WHITE;
-const uint16_t DIM = TFT_WHITE;  // White headings and secondary text for high contrast
-const uint16_t BEST_GREEN = TFT_GREEN;
-const uint16_t VFR_GREEN = BEST_GREEN;
+uint16_t BG = TFT_BLACK;
+uint16_t FG = TFT_WHITE;
+uint16_t DIM = TFT_WHITE;
+uint16_t warningColor = TFT_YELLOW;
+const int BACKLIGHT_PIN = 21;
+const int LIGHT_SENSOR_PIN = 34;
+const uint16_t BEST_GREEN = TFT_GREEN;  // Best runway text on black
+const uint16_t VFR_GREEN = 0x01C2;      // Deep forest green in RGB565
 
 TFT_eSPI tft = TFT_eSPI();
 
@@ -78,6 +120,7 @@ Preferences prefs;
 struct RunwayEnd {
   String id;
   float headingTrue;
+  bool magneticEstimate;
 };
 
 struct AirportRunways {
@@ -87,6 +130,16 @@ struct AirportRunways {
 };
 
 AirportRunways runwayData[MAX_AIRPORTS];
+
+// Download target. Results are copied into runwayData only
+// after a complete download, so a failed refresh never
+// wipes good cached runways.
+AirportRunways runwayTemp[MAX_AIRPORTS];
+
+// Real time (epoch seconds) of the last full runway refresh.
+// 0 = unknown (e.g. cache written by an older version).
+uint64_t runwayCacheTime = 0;
+
 // Modes: 0=AUTO, 1=FILTER downloaded ends, 2=MANUAL runway ends.
 struct RunwayPreference {
   uint8_t mode = 0;
@@ -103,7 +156,7 @@ String savedPassword;
 String scannedSSID[30];
 int scannedRSSI[30];
 int scannedCount = 0;
-bool scanAttempted = false;
+bool scanInProgress = false;
 
 int airportCount = 0;
 
@@ -153,17 +206,33 @@ bool runwayIsSelected(int a, const String &id) {
 
 
 int currentAirport = 0;
+uint8_t rotationAirports[MAX_AIRPORTS];
+int rotationCount = 0;
+int rotationSlot = 0;
 int rotationSeconds = 5;
 
 bool useFahrenheit = true;
 bool use24Hour = false;
 bool observationUTC = false;
+bool invertColors = false;   // Saved setting, passed to tft.invertDisplay()
+bool displayInverted = false;  // What the panel is showing right now
+                               // (differs from invertColors during a preview)
+
+int brightness = 100;
+bool autoBrightness = false;
+bool whiteBackground = false;
+bool sleepEnabled = false;
+int sleepStart = 22 * 60;
+int sleepEnd = 6 * 60;
+bool displayAsleep = false;
 
 String timezoneName = "America/New_York";
 String timezoneRule =
   "EST5EDT,M3.2.0,M11.1.0";
 
 bool setupMode = false;
+bool setupFromBootFailure = false;  // Portal opened because Wi-Fi failed
+unsigned long setupActivityAt = 0;  // Last web request or touch in setup
 bool portalInitialized = false;
 bool lastTouchDown = false;
 bool firstFetch = true;
@@ -172,6 +241,8 @@ unsigned long lastRotate = 0;
 unsigned long lastFetch = 0;
 unsigned long lastWiFiRetry = 0;
 unsigned long lastRunwayAttempt = 0;
+unsigned long lastRunwayRefreshAttempt = 0;
+bool runwayRefreshTried = false;
 unsigned long restartAt = 0;
 
 long lastClockMinute = -1;
@@ -258,7 +329,87 @@ void applyTimezone() {
   tzset();
 }
 
+// Sends the panel's invert command. No redraw is needed:
+// the panel inverts what is already on screen.
+void setDisplayInverted(bool inverted) {
+  displayInverted = inverted;
+  tft.invertDisplay(inverted);
+}
+
+// Records activity in setup mode so the idle Wi-Fi
+// retry does not restart while someone is using it.
+void markSetupActivity() {
+  setupActivityAt = millis();
+}
+
 // Bold lettering, same font sizes as v4.3
+void applyTheme() {
+  BG = whiteBackground ? TFT_WHITE : TFT_BLACK;
+  FG = whiteBackground ? TFT_BLACK : TFT_WHITE;
+  DIM = FG;
+  warningColor = whiteBackground ? 0x8200 : TFT_YELLOW;
+}
+
+// Equal times leave the screen awake. An overnight interval wraps at midnight.
+bool inSleepWindow(int minutes, int start, int end) {
+  if (start == end) return false;
+  if (start < end) return minutes >= start && minutes < end;
+  return minutes >= start || minutes < end;
+}
+
+void updateBacklight() {
+  static int lastDuty = -1;
+  static int filteredLight = -1;
+  static unsigned long lastLightRead = 0;
+  displayAsleep = false;
+
+  if (!setupMode && sleepEnabled) {
+    time_t now = time(nullptr);
+    struct tm local;
+    if (now >= 1700000000 && localtime_r(&now, &local)) {
+      displayAsleep = inSleepWindow(local.tm_hour * 60 + local.tm_min,
+                                  sleepStart, sleepEnd);
+    }
+  }
+
+  int duty = max(1, brightness * brightness * 255 / 10000);
+  if (setupMode) {
+    duty = max(duty, 51);  // Keep setup readable even at minimum brightness.
+  } else if (displayAsleep) {
+    duty = 0;
+  } else if (autoBrightness) {
+    unsigned long now = millis();
+    if (filteredLight < 0 || now - lastLightRead >= 500UL) {
+      // CYD divider: readings fall as ambient light increases.
+      int reading = analogReadMilliVolts(LIGHT_SENSOR_PIN);
+      filteredLight = filteredLight < 0 ? reading : (3 * filteredLight + reading) / 4;
+      lastLightRead = now;
+    }
+    int level = map(constrain(filteredLight, 25, 1250), 25, 1250, 100, 12);
+    duty = max(3, level * level * 255 / 10000);
+  }
+
+  if (duty != lastDuty) {
+    analogWrite(BACKLIGHT_PIN, duty);
+    lastDuty = duty;
+  }
+}
+
+String settingsTime(int minutes) {
+  char buffer[8];
+  snprintf(buffer, sizeof(buffer), "%02d:%02d", minutes / 60, minutes % 60);
+  return String(buffer);
+}
+
+int parseSettingsTime(const String &value, int fallback) {
+  if (value.length() != 5 || value[2] != ':' ||
+      !isDigit(value[0]) || !isDigit(value[1]) ||
+      !isDigit(value[3]) || !isDigit(value[4])) return fallback;
+  int hour = value.substring(0, 2).toInt();
+  int minute = value.substring(3).toInt();
+  return hour < 24 && minute < 60 ? hour * 60 + minute : fallback;
+}
+
 void drawHeavyText(
   String text,
   int x,
@@ -300,8 +451,14 @@ void statusMessage(String title, String detail) {
 // AIRPORT CONFIGURATION - NOW 20 AIRPORTS
 // =====================================================
 
+void advanceAirport() {
+  rotationSlot = (rotationSlot + 1) % rotationCount;
+  currentAirport = rotationAirports[rotationSlot];
+}
+
 void parseAirports(String input) {
   airportCount = 0;
+  rotationCount = 0;
 
   input.toUpperCase();
   input.replace("\r", ",");
@@ -313,7 +470,7 @@ void parseAirports(String input) {
 
   while (
     start < input.length() &&
-    airportCount < MAX_AIRPORTS
+    rotationCount < MAX_AIRPORTS
   ) {
     int end = input.indexOf(',', start);
     if (end < 0) end = input.length();
@@ -332,15 +489,10 @@ void parseAirports(String input) {
     }
 
     if (valid) {
-      bool duplicate = false;
-
-      for (int j = 0; j < airportCount; j++) {
-        if (airports[j] == id) duplicate = true;
-      }
-
-      if (!duplicate) {
-        airports[airportCount++] = id;
-      }
+      int index = 0;
+      while (index < airportCount && airports[index] != id) index++;
+      if (index == airportCount) airports[airportCount++] = id;
+      rotationAirports[rotationCount++] = index;
     }
 
     start = end + 1;
@@ -349,6 +501,7 @@ void parseAirports(String input) {
   if (airportCount == 0) {
     airports[0] = "KRDU";
     airportCount = 1;
+    rotationAirports[rotationCount++] = 0;
   }
 
   for (int i = 0; i < MAX_AIRPORTS; i++) {
@@ -357,15 +510,16 @@ void parseAirports(String input) {
     runwayData[i].loaded = false;
   }
 
-  currentAirport = 0;
+  rotationSlot = 0;
+  currentAirport = rotationAirports[0];
 }
 
 String airportListText() {
   String result;
 
-  for (int i = 0; i < airportCount; i++) {
+  for (int i = 0; i < rotationCount; i++) {
     if (i) result += "\n";
-    result += airports[i];
+    result += airports[rotationAirports[i]];
   }
 
   return result;
@@ -382,6 +536,13 @@ void saveSettings() {
   prefs.putBool("fahrenheit", useFahrenheit);
   prefs.putBool("hour24", use24Hour);
   prefs.putBool("obsUTC", observationUTC);
+  prefs.putBool("invert", invertColors);
+  prefs.putInt("brightness", brightness);
+  prefs.putBool("autoLight", autoBrightness);
+  prefs.putBool("whiteBg", whiteBackground);
+  prefs.putBool("sleepOn", sleepEnabled);
+  prefs.putInt("sleepStart", sleepStart);
+  prefs.putInt("sleepEnd", sleepEnd);
   prefs.putString("tzname", timezoneName);
   prefs.putString("tzrule", timezoneRule);
   prefs.end();
@@ -394,6 +555,13 @@ void loadSettings() {
   useFahrenheit = prefs.getBool("fahrenheit", true);
   use24Hour = prefs.getBool("hour24", false);
   observationUTC = prefs.getBool("obsUTC", false);
+  invertColors = prefs.getBool("invert", false);
+  brightness = constrain(prefs.getInt("brightness", 100), 1, 100);
+  autoBrightness = prefs.getBool("autoLight", false);
+  whiteBackground = prefs.getBool("whiteBg", false);
+  sleepEnabled = prefs.getBool("sleepOn", false);
+  sleepStart = constrain(prefs.getInt("sleepStart", 22 * 60), 0, 1439);
+  sleepEnd = constrain(prefs.getInt("sleepEnd", 6 * 60), 0, 1439);
 
   timezoneName = prefs.getString(
     "tzname", "America/New_York"
@@ -419,8 +587,8 @@ void loadSettings() {
 // RUNWAY CACHE
 // =====================================================
 
-void addRunway(int a, String id, float heading) {
-  if (a < 0 || a >= airportCount) return;
+void addRunwayTo(AirportRunways &r, String id, float heading, bool magneticEstimate) {
+  id.trim();
 
   if (
     id.length() == 0 ||
@@ -428,8 +596,6 @@ void addRunway(int a, String id, float heading) {
     heading < 0 ||
     heading > 360
   ) return;
-
-  AirportRunways &r = runwayData[a];
 
   if (r.count >= MAX_RUNWAY_ENDS) return;
 
@@ -439,11 +605,23 @@ void addRunway(int a, String id, float heading) {
 
   r.ends[r.count].id = id;
   r.ends[r.count].headingTrue = heading;
+  r.ends[r.count].magneticEstimate = magneticEstimate;
   r.count++;
+}
+
+void addRunway(int a, String id, float heading) {
+  if (a < 0 || a >= airportCount) return;
+  addRunwayTo(runwayData[a], id, heading, false);
 }
 
 String runwayCacheKey(String airport) {
   return "r" + airport;
+}
+
+void saveRunwayCacheTime() {
+  prefs.begin("metar-rwy", false);
+  prefs.putULong64("_ts", runwayCacheTime);
+  prefs.end();
 }
 
 void saveRunwayCache() {
@@ -459,6 +637,7 @@ void saveRunwayCache() {
       data += runwayData[a].ends[i].id;
       data += ":";
       data += String(runwayData[a].ends[i].headingTrue, 1);
+      if (runwayData[a].ends[i].magneticEstimate) data += "M";
     }
 
     prefs.putString(
@@ -471,6 +650,8 @@ void saveRunwayCache() {
 
 void loadRunwayCache() {
   prefs.begin("metar-rwy", true);
+
+  runwayCacheTime = prefs.getULong64("_ts", 0);
 
   for (int a = 0; a < airportCount; a++) {
     String data = prefs.getString(
@@ -490,10 +671,8 @@ void loadRunwayCache() {
 
       if (colon > 0) {
         String id = entry.substring(0, colon);
-        float heading =
-          entry.substring(colon + 1).toFloat();
-
-        addRunway(a, id, heading);
+        String heading = entry.substring(colon + 1);
+        addRunwayTo(runwayData[a], id, heading.toFloat(), heading.endsWith("M"));
       }
 
       start = end + 1;
@@ -593,53 +772,138 @@ String csvField(const String &line, int wanted) {
   return "";
 }
 
-void processRunwayCSVLine(const String &line) {
-  String airport = csvField(line, 2);
-  int index = -1;
+// One shared matching rule for database identifiers.
+// Some US local airports use W13 in OurAirports but KW13 in
+// METARs, so a 3-character identifier containing a digit also
+// matches the same identifier with a K prefix.
+int matchAirportIndex(const String &ident) {
+  if (ident.length() == 0) return -1;
+
+  bool aliasCandidate =
+    ident.length() == 3 &&
+    (isDigit(ident[0]) || isDigit(ident[1]) || isDigit(ident[2]));
 
   for (int i = 0; i < airportCount; i++) {
-    // Some US local airports use W13 in OurAirports but KW13 in METARs.
-    // Restrict K-prefix fallback to a three-character US local identifier.
-    bool localAlias = airport.length() == 3 && airports[i].length() == 4 && airports[i][0] == 'K' &&
-      airports[i].substring(1) == airport &&
-      (airport[0] >= '0' && airport[0] <= '9' ||
-       airport[1] >= '0' && airport[1] <= '9' ||
-       airport[2] >= '0' && airport[2] <= '9');
-    if (airports[i] == airport || localAlias) {
-      index = i;
-      break;
-    }
+    if (airports[i] == ident) return i;
+
+    if (
+      aliasCandidate &&
+      airports[i].length() == 4 &&
+      airports[i][0] == 'K' &&
+      airports[i].substring(1) == ident
+    ) return i;
   }
 
-  if (index < 0) return;
-  if (runwayPrefs[index].mode == 2) return;
-  if (csvField(line, 7) == "1") return;
+  return -1;
+}
 
-  String lowID = csvField(line, 8);
-  String lowHeading = csvField(line, 12);
+// Approximate heading from a runway designator such as 09,
+// 27L or 36: number x 10. Runway numbers are magnetic, so this
+// is only used when the database has no true heading.
+// Returns -1 for designators that are not 01-36 (helipads,
+// water lanes such as N/S, etc.).
+float headingFromDesignator(String id) {
+  id.trim();
+  if (id.length() < 2) return -1;
+  if (!isDigit(id[0]) || !isDigit(id[1])) return -1;
+  if (id.length() > 3) return -1;
+  if (id.length() == 3 && id[2] != 'L' && id[2] != 'R' && id[2] != 'C')
+    return -1;
 
-  String highID = csvField(line, 14);
-  String highHeading = csvField(line, 18);
+  int number = (id[0] - '0') * 10 + (id[1] - '0');
+  if (number < 1 || number > 36) return -1;
 
-  if (lowHeading.length() > 0) {
-    addRunway(index, lowID, lowHeading.toFloat());
-  }
+  return number * 10.0f;
+}
 
-  if (highHeading.length() > 0) {
-    addRunway(index, highID, highHeading.toFloat());
-  }
+void addDatabaseRunwayEnd(
+  AirportRunways &r,
+  String id,
+  String headingText
+) {
+  id.trim();
+  headingText.trim();
+  if (id.length() == 0) return;
+
+  float heading =
+    headingText.length() > 0 ?
+      headingText.toFloat() :
+      headingFromDesignator(id);
+
+  if (heading < 0) return;
+
+  addRunwayTo(r, id, heading, headingText.length() == 0);
+}
+
+// needed[] marks which airports this download is collecting.
+void processRunwayCSVLine(
+  const String &line,
+  const bool needed[]
+) {
+  int index = matchAirportIndex(csvField(line, 2));
+
+  if (index < 0 || !needed[index]) return;
+  if (csvField(line, 7) == "1") return;  // closed runway
+
+  addDatabaseRunwayEnd(
+    runwayTemp[index],
+    csvField(line, 8),   // le_ident
+    csvField(line, 12)   // le_heading_degT
+  );
+
+  addDatabaseRunwayEnd(
+    runwayTemp[index],
+    csvField(line, 14),  // he_ident
+    csvField(line, 18)   // he_heading_degT
+  );
+}
+
+void drawDownloadProgress(int percent) {
+  tft.fillRect(0, 168, 240, 26, BG);
+
+  drawHeavyText(
+    "Downloading " + String(percent) + "%",
+    120, 180, 2,
+    FG, BG, MC_DATUM
+  );
 }
 
 // =====================================================
 // RUNWAY DOWNLOAD
 // Stream CSV without loading it into RAM.
-// Cache is retained when a download fails.
+// refreshAll = false: only airports with no runway data.
+// refreshAll = true:  every AUTO/FILTER airport (periodic
+//                     refresh, picks up renumbered runways).
+// Results go into runwayTemp and replace runwayData only
+// after a complete download, so the cache is retained when
+// a download fails.
 // =====================================================
 
-bool downloadRunwayDatabase() {
+bool downloadRunwayDatabase(bool refreshAll) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
-  Serial.println("Downloading runway database...");
+  bool needed[MAX_AIRPORTS];
+  bool anyNeeded = false;
+
+  for (int i = 0; i < MAX_AIRPORTS; i++) {
+    needed[i] =
+      i < airportCount &&
+      runwayPrefs[i].mode != 2 &&
+      (refreshAll || !runwayData[i].loaded);
+
+    if (needed[i]) anyNeeded = true;
+
+    runwayTemp[i].count = 0;
+    runwayTemp[i].loaded = false;
+  }
+
+  if (!anyNeeded) return true;
+
+  Serial.println(
+    refreshAll ?
+      "Refreshing runway database..." :
+      "Downloading runway database..."
+  );
 
   statusMessage("RUNWAY DATABASE", "Downloading...");
 
@@ -648,6 +912,11 @@ bool downloadRunwayDatabase() {
 
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
+  // HTTP/1.0 prevents chunked transfer encoding. The raw
+  // stream from getStreamPtr() does not remove chunk
+  // markers, which would otherwise corrupt CSV lines.
+  http.useHTTP10(true);
 
   if (!http.begin(client, RUNWAY_URL)) return false;
 
@@ -661,84 +930,89 @@ bool downloadRunwayDatabase() {
     return false;
   }
 
-  // Do not clear existing runway cache.
-  // Only airports with missing runway data need records.
-  bool missing[MAX_AIRPORTS];
-
-  for (int i = 0; i < airportCount; i++) {
-    missing[i] = !runwayData[i].loaded && runwayPrefs[i].mode != 2;
-  }
-
   WiFiClient *stream = http.getStreamPtr();
 
-  int remaining = http.getSize();
-  bool knownLength = remaining >= 0;
+  int totalSize = http.getSize();
+  bool knownLength = totalSize > 0;
+  int remaining = totalSize;
 
   String line;
   line.reserve(512);
 
+  uint8_t buffer[1024];
+
   unsigned long lastByte = millis();
   unsigned long totalBytes = 0;
+  int lastPercent = -1;
   bool complete = false;
 
   while (true) {
-    if (stream->available() > 0) {
-      int c = stream->read();
-      if (c < 0) continue;
+    int availableRaw = stream->available();
+    size_t available = availableRaw > 0 ? (size_t)availableRaw : 0;
 
-      lastByte = millis();
-      totalBytes++;
+    if (available > 0) {
+      size_t toRead = available;
+      if (toRead > sizeof(buffer)) toRead = sizeof(buffer);
+      if (knownLength && toRead > (size_t)remaining)
+        toRead = remaining;
 
-      if (knownLength) remaining--;
+      int got = stream->read(buffer, toRead);
 
-      if (c == '\n') {
-        if (line.length() > 0) {
-          String airport = csvField(line, 2);
+      if (got > 0) {
+        lastByte = millis();
+        totalBytes += got;
+        if (knownLength) remaining -= got;
 
-          for (int a = 0; a < airportCount; a++) {
-            if (missing[a] && (airports[a] == airport ||
-              (airport.length() == 3 && airports[a].length() == 4 &&
-               airports[a][0] == 'K' && airports[a].substring(1) == airport))) {
-              processRunwayCSVLine(line);
-              break;
-            }
+        for (int b = 0; b < got; b++) {
+          char c = (char)buffer[b];
+
+          if (c == '\n') {
+            if (line.length() > 0)
+              processRunwayCSVLine(line, needed);
+            line = "";
+          } else if (c != '\r') {
+            if (line.length() < 1000) line += c;
           }
         }
-        line = "";
-      } else if (c != '\r') {
-        if (line.length() < 1000) {
-          line += (char)c;
+
+        if (knownLength) {
+          int percent = (int)(
+            (uint64_t)(totalSize - remaining) * 100 / totalSize
+          );
+
+          if (percent / 5 != lastPercent / 5) {
+            lastPercent = percent;
+            drawDownloadProgress(percent);
+          }
         }
       }
+    }
 
-      if (knownLength && remaining <= 0) {
-        complete = true;
-        break;
-      }
-    } else {
-      if (knownLength && remaining <= 0) {
-        complete = true;
-        break;
-      }
+    if (knownLength && remaining <= 0) {
+      complete = true;
+      break;
+    }
 
+    if (available == 0) {
       if (!stream->connected()) {
+        // Without a length, a clean close means done.
         if (!knownLength) complete = true;
-        break;
-      }
-
-      if (millis() - lastByte > 15000UL) {
-        Serial.println("Runway download timeout");
         break;
       }
 
       delay(1);
     }
 
+    if (millis() - lastByte > 15000UL) {
+      Serial.println("Runway download timeout");
+      break;
+    }
+
     yield();
   }
 
   if (complete && line.length() > 0) {
-    processRunwayCSVLine(line);
+    processRunwayCSVLine(line, needed);
   }
 
   http.end();
@@ -752,9 +1026,13 @@ bool downloadRunwayDatabase() {
     return false;
   }
 
+  // Replace data only for airports the download found.
+  // An airport with no database entry keeps whatever it had.
   for (int i = 0; i < airportCount; i++) {
-    runwayData[i].loaded =
-      runwayData[i].count > 0;
+    if (needed[i] && runwayTemp[i].count > 0) {
+      runwayData[i] = runwayTemp[i];
+      runwayData[i].loaded = true;
+    }
 
     Serial.printf(
       "%s: %d runway ends\n",
@@ -764,7 +1042,18 @@ bool downloadRunwayDatabase() {
   }
 
   saveRunwayCache();
-  applyManualRunways();
+
+  // Record the refresh time once the clock is valid.
+  time_t nowEpoch = time(nullptr);
+
+  if (
+    nowEpoch >= 1700000000 &&
+    (refreshAll || runwayCacheTime == 0)
+  ) {
+    runwayCacheTime = (uint64_t)nowEpoch;
+    saveRunwayCacheTime();
+  }
+
   return true;
 }
 
@@ -804,7 +1093,7 @@ int bestRunwayIndex(int a, JsonObjectConst metar) {
   float maximumHeadwind = -100000.0f;
 
   for (int i = 0; i < r.count; i++) {
-    if (!runwayIsSelected(a, r.ends[i].id)) continue;
+    if (!runwayIsSelected(a, r.ends[i].id) || r.ends[i].magneticEstimate) continue;
     float difference =
       (windDirection - r.ends[i].headingTrue) *
       DEG_TO_RAD;
@@ -904,19 +1193,37 @@ void drawRunways(JsonObjectConst metar) {
     if (i != best && runwayIsSelected(currentAirport, r.ends[i].id)) order[n++] = i;
   }
 
-  int x = 232;
-  int minimumX = 91;
+  const int rightX = 232;
+  const int minimumX = 91;
+  const int availableWidth = rightX - minimumX;
 
-  for (int j = n - 1; j >= 0; j--) {
-    int i = order[j];
+  // Choose what fits in priority order, so the best
+  // runway (order[0]) always gets space first.
+  int shown[MAX_RUNWAY_ENDS];
+  int shownCount = 0;
+  int usedWidth = 0;
+
+  for (int j = 0; j < n; j++) {
+    int width = tft.textWidth(r.ends[order[j]].id, 2) + 7;
+
+    if (usedWidth + width > availableWidth) continue;
+
+    usedWidth += width;
+    shown[shownCount++] = order[j];
+  }
+
+  // Draw right to left, so the best runway ends up
+  // leftmost, next to the RUNWAYS label (as before).
+  int x = rightX;
+
+  for (int j = shownCount - 1; j >= 0; j--) {
+    int i = shown[j];
 
     String id = r.ends[i].id;
     int width = tft.textWidth(id, 2) + 7;
 
-    if (x - width < minimumX) continue;
-
     uint16_t color =
-      (i == best) ? BEST_GREEN : FG;
+      (i == best) ? (whiteBackground ? VFR_GREEN : BEST_GREEN) : FG;
 
     drawHeavyText(
       id, x - 1, y, 2,
@@ -1074,7 +1381,7 @@ void drawClockLine(long obsTimestamp) {
         ageMinutes >= 120 ?
           "STALE METAR" : "OLD METAR",
         120, 311, 2,
-        TFT_YELLOW, BG, MC_DATUM
+        warningColor, BG, MC_DATUM
       );
     }
   }
@@ -1091,6 +1398,44 @@ uint16_t categoryColor(String category) {
   if (category == "LIFR") return TFT_MAGENTA;
 
   return TFT_DARKGREY;
+}
+
+// Invert the station altimeter reduction, then solve ISA density for height.
+// Dew point supplies vapor pressure when available. Otherwise use dry air.
+float densityAltitudeFeet(float elevationM, float altimeterHpa, float tempC,
+                          float dewpointC) {
+  if (!isfinite(elevationM) || !isfinite(altimeterHpa) || !isfinite(tempC) ||
+      elevationM < -500.0f || elevationM > 6000.0f ||
+      altimeterHpa < 850.0f || altimeterHpa > 1100.0f ||
+      tempC < -90.0f || tempC > 65.0f) return NAN;
+
+  const float lapseRate = 0.0065f;
+  const float standardTemp = 288.15f;
+  const float pressureExponent = 5.25588f;
+  const float standardDensity = 1.225f;
+  const float stationPressurePa = 100.0f * altimeterHpa *
+    powf(1.0f - lapseRate * elevationM / standardTemp, pressureExponent);
+  float vaporPressurePa = 0.0f;
+  if (isfinite(dewpointC) && dewpointC >= -100.0f && dewpointC <= tempC) {
+    vaporPressurePa = 611.2f * expf(17.67f * dewpointC / (dewpointC + 243.5f));
+  }
+
+  const float tempK = tempC + 273.15f;
+  const float density = (stationPressurePa - vaporPressurePa) / (287.05f * tempK)
+                        + vaporPressurePa / (461.5f * tempK);
+  const float heightM = standardTemp / lapseRate *
+    (1.0f - powf(density / standardDensity, 1.0f / (pressureExponent - 1.0f)));
+  return heightM * 3.28084f;
+}
+
+String densityAltitudeText(JsonObjectConst metar) {
+  if (!metar["elev"].is<float>() || !metar["altim"].is<float>() ||
+      !metar["temp"].is<float>()) return "N/A";
+  float dewpoint = metar["dewp"] | NAN;
+  float feet = densityAltitudeFeet(metar["elev"].as<float>(), metar["altim"].as<float>(),
+                                 metar["temp"].as<float>(), dewpoint);
+  if (!isfinite(feet)) return "N/A";
+  return String(lroundf(feet / 100.0f) * 100L) + " ft";
 }
 
 void drawMETAR(JsonObjectConst metar) {
@@ -1134,9 +1479,19 @@ void drawMETAR(JsonObjectConst metar) {
   String gust = valueText(metar["wgst"], "");
 
   if (speed != "--") {
-    if (speed == "0" && direction == "0") {
+    if (speed == "0") {
       wind = "CALM";
     } else {
+      // Numeric directions are shown with 3 digits (050).
+      if (direction != "--" && direction != "VRB") {
+        char directionBuffer[8];
+        snprintf(
+          directionBuffer, sizeof(directionBuffer),
+          "%03d", direction.toInt()
+        );
+        direction = directionBuffer;
+      }
+
       wind =
         (direction == "--" ? "VRB" : direction) +
         " @ " + speed + " kt";
@@ -1146,11 +1501,11 @@ void drawMETAR(JsonObjectConst metar) {
     }
   }
 
-  displayRow(55, "WIND", wind);
+  displayRow(52, "WIND", wind);
 
   // CLOUDS
   displayRow(
-    85, "CLOUDS",
+    78, "CLOUDS",
     cloudDescription(metar["clouds"])
   );
 
@@ -1160,7 +1515,7 @@ void drawMETAR(JsonObjectConst metar) {
   if (visibility != "--")
     visibility += " SM";
 
-  displayRow(115, "VIS", visibility);
+  displayRow(104, "VIS", visibility);
 
   // ALTIMETER
   String altimeter = "--";
@@ -1173,7 +1528,7 @@ void drawMETAR(JsonObjectConst metar) {
     );
   }
 
-  displayRow(145, "ALT", altimeter + " inHg");
+  displayRow(130, "ALT", altimeter + " inHg");
 
   // TEMPERATURE / DEW POINT
   String tempDew =
@@ -1182,7 +1537,9 @@ void drawMETAR(JsonObjectConst metar) {
     temperatureText(metar["dewp"]) +
     (useFahrenheit ? " F" : " C");
 
-  displayRow(175, "TEMP/DEW", tempDew);
+  displayRow(156, "TEMP/DEW", tempDew);
+
+  displayRow(182, "DEN ALT", densityAltitudeText(metar));
 
   // WEATHER
   String weather = weatherDescription(
@@ -1190,9 +1547,9 @@ void drawMETAR(JsonObjectConst metar) {
   );
 
   displayRow(
-    205, "WEATHER", weather,
+    208, "WEATHER", weather,
     weather == "None reported" ?
-      DIM : TFT_YELLOW
+      DIM : warningColor
   );
 
   // RUNWAYS
@@ -1210,7 +1567,7 @@ void drawMETAR(JsonObjectConst metar) {
 }
 
 void drawCurrentAirport() {
-  if (airportCount == 0) return;
+  if (airportCount == 0 || displayAsleep) return;
 
   if (metarCache[currentAirport].length() == 0) {
     statusMessage(
@@ -1284,12 +1641,22 @@ bool fetchAllMETARs() {
 
     http.addHeader(
       "User-Agent",
-      "ESP32-METAR-Display/4.4"
+      String("ESP32-METAR-Display/") + VERSION_TEXT
     );
 
     int code = http.GET();
 
     Serial.printf("METAR HTTP: %d\n", code);
+
+    // 204 = valid request, no recent METAR for these
+    // stations. Not a failure: keep any previous reports.
+    if (code == HTTP_CODE_NO_CONTENT) {
+      Serial.println("No recent METARs for: " + ids);
+      http.end();
+      anySuccess = true;
+      delay(20);
+      continue;
+    }
 
     if (code != HTTP_CODE_OK) {
       allSuccess = false;
@@ -1300,6 +1667,15 @@ bool fetchAllMETARs() {
     // Read only this batch's response.
     String payload = http.getString();
     http.end();
+
+    payload.trim();
+
+    // An empty 200 response also means "no data".
+    if (payload.length() == 0) {
+      anySuccess = true;
+      delay(20);
+      continue;
+    }
 
     JsonDocument doc;
 
@@ -1354,28 +1730,20 @@ bool fetchAllMETARs() {
 // =====================================================
 
 void scanAvailableNetworks() {
+  if (scanInProgress) return;
   Serial.println("Scanning nearby Wi-Fi networks...");
-
-  scannedCount = 0;
-  scanAttempted = true;
-
-  // Ensure both AP and station interfaces are enabled.
-  // Keep the setup AP running for the phone.
-  WiFi.mode(WIFI_AP_STA);
-
-  // Disconnect the old station connection without
-  // erasing credentials stored in Preferences.
-  WiFi.disconnect(false, false);
-
-  delay(150);
-
   WiFi.scanDelete();
+  scanInProgress = WiFi.scanNetworks(true, true) == WIFI_SCAN_RUNNING;
+}
 
-  int found = WiFi.scanNetworks(
-    false,  // synchronous
-    true    // include hidden networks
-  );
+void updateNetworkScan() {
+  if (!scanInProgress) return;
+  int found = WiFi.scanComplete();
+  if (found == WIFI_SCAN_RUNNING) return;
 
+  scanInProgress = false;
+  if (found < 0) return;
+  scannedCount = 0;
   Serial.printf("Wi-Fi networks found: %d\n", found);
 
   if (found > 0) {
@@ -1466,15 +1834,69 @@ button {
 .secondary {background:#53627e;}
 small {color:#c4d0e2;}
 .info {color:#9bd4f5;}
+.check {
+ display:flex;
+ align-items:center;
+ gap:10px;
+ margin-top:12px;
+}
+.check input {
+ width:auto;
+ margin:0;
+ transform:scale(1.4);
+}
 </style>
 </head>
 <body>
 <main>
 <h1>METAR Weather Station</h1>
-<p>Version 4.5 configuration</p>
+<p>Version )HTML";
+
+  page += VERSION_TEXT;
+
+  page += R"HTML( configuration</p>
 
 <form action="/save" method="POST">
+)HTML";
 
+  // Invert-colors checkbox at the top of the form.
+  // Tapping it flips the screen at once through /invert.
+  // An unchecked box is not submitted, so /save
+  // treats a missing "invert" field as false.
+  // The box shows what the screen is showing now,
+  // so it matches the panel if the page is reloaded
+  // during a preview.
+  page += "<label class=\"check\">";
+  page += "<input type=\"checkbox\" name=\"invert\" value=\"1\"";
+  if (displayInverted) page += " checked";
+  // XMLHttpRequest rather than fetch(): works in older
+  // captive-portal browsers on phones.
+  page += " onchange=\"var x=new XMLHttpRequest();";
+  page += "x.open('GET','/invert?on='+(this.checked?1:0));";
+  page += "x.send();\">";
+  page += "Check this box to invert the display colors.";
+  page += "</label>";
+  page += "<label>Manual brightness (1–100%)</label>";
+  page += "<input type=\"number\" name=\"brightness\" min=\"1\" max=\"100\" value=\"";
+  page += String(brightness) + "\">";
+  page += "<label class=\"check\"><input type=\"checkbox\" name=\"autoLight\"";
+  if (autoBrightness) page += " checked";
+  page += ">Automatic brightness (onboard light sensor)</label>";
+  page += "<label class=\"check\"><input type=\"checkbox\" name=\"whiteBg\"";
+  if (whiteBackground) page += " checked";
+  page += ">White background</label>";
+  page += "<label class=\"check\"><input type=\"checkbox\" name=\"sleepOn\"";
+  if (sleepEnabled) page += " checked";
+  page += ">Daily screen sleep</label>";
+  page += "<label>Screen off (local time)</label><input type=\"time\" name=\"sleepStart\" value=\"";
+  page += settingsTime(sleepStart) + "\">";
+  page += "<label>Screen on (local time)</label><input type=\"time\" name=\"sleepEnd\" value=\"";
+  page += settingsTime(sleepEnd) + "\">";
+  page += "<small>Equal off and on times keep the screen on.</small>";
+  page += "<small>The inversion setting previews immediately. ";
+  page += "Press Save and Restart to keep it.</small>";
+
+  page += R"HTML(
 <h2>Airports</h2>
 <label>ICAO airport identifiers</label>
 <textarea name="airports" required>
@@ -1484,7 +1906,7 @@ small {color:#c4d0e2;}
 
   page += R"HTML(
 </textarea>
-<small>Up to 20 airports, one per line.</small>
+<small>Up to 20 rotation slots, one per line. Repeat an airport to show it more often.</small>
 )HTML";
 
   page += "<h2>Runway configuration</h2>";
@@ -1717,7 +2139,7 @@ void setupScreen() {
 
   drawHeavyText(
     AP_NAME, 120, 153, 4,
-    TFT_YELLOW, BG, MC_DATUM
+    warningColor, BG, MC_DATUM
   );
 
   drawHeavyText(
@@ -1735,6 +2157,13 @@ void setupScreen() {
     FG, BG, MC_DATUM
   );
 
+  if (setupFromBootFailure && savedSSID.length() > 0) {
+    drawHeavyText(
+      "Wi-Fi retry in 5 min if idle", 120, 282, 2,
+      warningColor, BG, MC_DATUM
+    );
+  }
+
   drawHeavyText(
     "TAP TOP TO EXIT", 120, 303, 2,
     TFT_GREEN, BG, MC_DATUM
@@ -1743,6 +2172,9 @@ void setupScreen() {
 
 void scheduleRestart() {
   restartAt = millis() + 2000UL;
+
+  // 0 means "no restart pending", so never store 0.
+  if (restartAt == 0) restartAt = 1;
 }
 
 // =====================================================
@@ -1753,11 +2185,30 @@ void initializePortalRoutes() {
   if (portalInitialized) return;
 
   server.on("/", HTTP_GET, []() {
-    server.send(200, "text/html", htmlPage());
+    markSetupActivity();
+    if (scanInProgress) {
+      server.send(200, "text/html",
+        "<!doctype html><meta name='viewport' content='width=device-width'>"
+        "<meta http-equiv='refresh' content='2;url=/'>"
+        "<title>Scanning Wi-Fi</title><p>Scanning for Wi-Fi networks...</p>");
+    } else {
+      server.send(200, "text/html", htmlPage());
+    }
+  });
+
+  // Live preview for the invert checkbox. Changes the
+  // panel only; nothing is saved until Save and Restart.
+  // Leaving setup without saving restarts the device,
+  // which restores the saved setting.
+  server.on("/invert", HTTP_GET, []() {
+    markSetupActivity();
+    setDisplayInverted(server.arg("on") == "1");
+    server.send(204, "text/plain", "");
   });
 
   // NEW: Re-scan Wi-Fi networks.
   server.on("/scan", HTTP_GET, []() {
+    markSetupActivity();
     scanAvailableNetworks();
 
     server.sendHeader("Location", "/");
@@ -1765,6 +2216,7 @@ void initializePortalRoutes() {
   });
 
   server.on("/save", HTTP_POST, []() {
+    markSetupActivity();
     String airportInput = server.arg("airports");
     parseAirports(airportInput);
     loadRunwayPreferences();
@@ -1797,6 +2249,16 @@ void initializePortalRoutes() {
     useFahrenheit = server.arg("temp") != "C";
     use24Hour = server.arg("hourformat") == "24";
     observationUTC = server.arg("obstime") == "UTC";
+
+    // Checked box submits "invert"; unchecked submits nothing.
+    invertColors = server.hasArg("invert");
+    int proposedBrightness = server.arg("brightness").toInt();
+    if (proposedBrightness >= 1 && proposedBrightness <= 100) brightness = proposedBrightness;
+    autoBrightness = server.hasArg("autoLight");
+    whiteBackground = server.hasArg("whiteBg");
+    sleepEnabled = server.hasArg("sleepOn");
+    sleepStart = parseSettingsTime(server.arg("sleepStart"), sleepStart);
+    sleepEnd = parseSettingsTime(server.arg("sleepEnd"), sleepEnd);
 
     String selectedZone = server.arg("timezone");
 
@@ -1854,6 +2316,10 @@ void initializePortalRoutes() {
       "</body></html>"
     );
 
+    // Make sure the panel matches the saved setting
+    // (normally the live preview already did this).
+    setDisplayInverted(invertColors);
+
     statusMessage(
       "Settings saved", "Restarting..."
     );
@@ -1862,6 +2328,7 @@ void initializePortalRoutes() {
   });
 
   server.on("/exit", HTTP_POST, []() {
+    markSetupActivity();
     server.send(
       200, "text/html",
       "<html><body>"
@@ -1873,6 +2340,7 @@ void initializePortalRoutes() {
   });
 
   server.onNotFound([]() {
+    markSetupActivity();
     server.sendHeader(
       "Location", "http://192.168.4.1/"
     );
@@ -1883,12 +2351,19 @@ void initializePortalRoutes() {
   portalInitialized = true;
 }
 
-void startSetupPortal() {
+// fromBootFailure = true when the saved Wi-Fi could not be
+// reached at power-up (e.g. router still booting after an
+// outage). The loop then retries Wi-Fi after idle time.
+void startSetupPortal(bool fromBootFailure = false) {
   if (setupMode) return;
 
   setupMode = true;
+  updateBacklight();
+  setupFromBootFailure = fromBootFailure;
+  markSetupActivity();
 
   WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect(false, false);
 
   // Start an open setup network.
   WiFi.softAP(AP_NAME);
@@ -1975,8 +2450,7 @@ void handleTouch() {
       if (screenY >= 240) {
         startSetupPortal();
       } else {
-        currentAirport =
-          (currentAirport + 1) % airportCount;
+        advanceAirport();
 
         lastRotate = millis();
         drawCurrentAirport();
@@ -1996,14 +2470,20 @@ void setup() {
   delay(1000);
 
   // VERIFIED BACKLIGHT
-  pinMode(21, OUTPUT);
-  digitalWrite(21, HIGH);
+  pinMode(LIGHT_SENSOR_PIN, INPUT);
+  analogWrite(BACKLIGHT_PIN, 255);
+
+  // Read the saved inversion setting before the
+  // display starts (loadSettings() runs later).
+  prefs.begin("metar-v4", true);
+  invertColors = prefs.getBool("invert", false);
+  prefs.end();
 
   // VERIFIED DISPLAY INITIALIZATION
   // KEEP EXACT ORDER
   tft.init();
   tft.setRotation(0);
-  tft.invertDisplay(true);
+  setDisplayInverted(invertColors);  // tft.invertDisplay(): false = unchecked, true = checked
 
   // VERIFIED TOUCH HARDWARE
   touchSPI.begin(
@@ -2017,7 +2497,7 @@ void setup() {
   touch.setRotation(0);
 
   statusMessage(
-    "Starting...", "METAR v4.5"
+    "Starting...", String("METAR v") + VERSION_TEXT
   );
 
   // Restore existing airport list
@@ -2030,6 +2510,8 @@ void setup() {
 
   parseAirports(savedAirports);
   loadSettings();
+  applyTheme();
+  updateBacklight();
 
   // Restore existing runway cache
   loadRunwayPreferences();
@@ -2045,7 +2527,9 @@ void setup() {
   prefs.end();
 
   if (!connectSavedWiFi()) {
-    startSetupPortal();
+    // true = opened automatically; the loop will
+    // restart and retry Wi-Fi if setup sits idle.
+    startSetupPortal(true);
     return;
   }
 
@@ -2060,12 +2544,10 @@ void setup() {
   firstFetch = true;
   lastRotate = millis();
 
-  if (fetchAllMETARs()) {
-    firstFetch = false;
-    lastFetch = millis();
-  } else {
-    Serial.println("Initial METAR download failed");
-  }
+  bool initialFetchOK = fetchAllMETARs();
+  firstFetch = false;
+  lastFetch = millis() - (initialFetchOK ? 0UL : REFRESH_MS - RETRY_MS);
+  if (!initialFetchOK) Serial.println("Initial METAR download failed");
 
   // Download runway data only if an airport
   // is missing cached runway information.
@@ -2079,7 +2561,7 @@ void setup() {
   if (needRunways) {
     lastRunwayAttempt = millis();
 
-    bool ok = downloadRunwayDatabase();
+    bool ok = downloadRunwayDatabase(false);
 
     Serial.println(
       ok ?
@@ -2090,7 +2572,9 @@ void setup() {
 
   drawCurrentAirport();
 
-  Serial.println("METAR Display v4.5 ready");
+  Serial.println(
+    String("METAR Display v") + VERSION_TEXT + " ready"
+  );
 }
 
 // =====================================================
@@ -2130,6 +2614,8 @@ void loop() {
           0, 319
         );
 
+        markSetupActivity();
+
         if (screenY < 240) {
           Serial.println(
             "Exiting Setup Mode by touch"
@@ -2146,8 +2632,34 @@ void loop() {
 
     lastTouchDown = down;
 
+    updateNetworkScan();
     dns.processNextRequest();
     server.handleClient();
+
+    // Power-up Wi-Fi failure (e.g. router still booting
+    // after an outage): if nobody is using setup, restart
+    // and try the saved network again. Waits longer when
+    // a phone is connected to the setup network, so a
+    // form being filled in is not interrupted.
+    if (setupFromBootFailure && savedSSID.length() > 0) {
+      unsigned long idle = millis() - setupActivityAt;
+      bool clientConnected = WiFi.softAPgetStationNum() > 0;
+
+      if (
+        idle >= (clientConnected ?
+          SETUP_IDLE_WITH_CLIENT_MS :
+          SETUP_IDLE_NO_CLIENT_MS)
+      ) {
+        Serial.println("Setup idle - retrying saved Wi-Fi");
+
+        statusMessage(
+          "Retrying Wi-Fi", "Restarting..."
+        );
+
+        delay(500);
+        ESP.restart();
+      }
+    }
 
     delay(5);
     return;
@@ -2157,7 +2669,11 @@ void loop() {
   // NORMAL WEATHER DISPLAY
   // =================================================
 
-  handleTouch();
+  bool wasAsleep = displayAsleep;
+  updateBacklight();
+  if (wasAsleep && !displayAsleep) drawCurrentAirport();
+  if (!displayAsleep) handleTouch();
+  else lastTouchDown = touch.touched();
 
   if (setupMode) return;
 
@@ -2165,12 +2681,11 @@ void loop() {
 
   // Automatic airport rotation
   if (
-    airportCount > 1 &&
+    rotationCount > 1 &&
     now - lastRotate >=
       (unsigned long)rotationSeconds * 1000UL
   ) {
-    currentAirport =
-      (currentAirport + 1) % airportCount;
+    advanceAirport();
 
     lastRotate = now;
     drawCurrentAirport();
@@ -2221,9 +2736,56 @@ void loop() {
     now - lastRunwayAttempt >= RUNWAY_RETRY_MS
   ) {
     lastRunwayAttempt = now;
+    time_t epoch = time(nullptr);
+    bool fullRefreshDue = runwayCacheTime != 0 && epoch >= 1700000000 &&
+      (uint64_t)epoch >= runwayCacheTime + RUNWAY_REFRESH_SECONDS &&
+      (!runwayRefreshTried || millis() - lastRunwayRefreshAttempt >= RUNWAY_RETRY_MS);
 
-    downloadRunwayDatabase();
+    if (!fullRefreshDue) downloadRunwayDatabase(false);
     drawCurrentAirport();
+  }
+
+  // Full runway refresh every 28 days, so renumbered or
+  // new runways are picked up. Needs a valid clock.
+  // A failed refresh keeps the old cache and is retried
+  // after RUNWAY_RETRY_MS.
+  time_t epochNow = time(nullptr);
+  bool anyDatabaseAirport = false;
+
+  for (int i = 0; i < airportCount; i++) {
+    if (runwayPrefs[i].mode != 2) anyDatabaseAirport = true;
+  }
+
+  if (anyDatabaseAirport && epochNow >= 1700000000) {
+    uint64_t epoch = (uint64_t)epochNow;
+
+    if (
+      runwayCacheTime == 0 ||
+      runwayCacheTime > epoch + 86400ULL
+    ) {
+      // Unknown (cache from an older version) or a bad
+      // stored time: start the 28-day period now.
+      runwayCacheTime = epoch;
+      saveRunwayCacheTime();
+    } else if (
+      epoch >= runwayCacheTime + RUNWAY_REFRESH_SECONDS &&
+      (!runwayRefreshTried ||
+       millis() - lastRunwayRefreshAttempt >= RUNWAY_RETRY_MS)
+    ) {
+      runwayRefreshTried = true;
+      lastRunwayRefreshAttempt = millis();
+      lastRunwayAttempt = millis();
+
+      bool ok = downloadRunwayDatabase(true);
+
+      Serial.println(
+        ok ?
+        "Runway refresh complete" :
+        "Runway refresh failed"
+      );
+
+      drawCurrentAirport();
+    }
   }
 
   // Update the clock every minute
@@ -2235,7 +2797,7 @@ void loop() {
     if (minuteNow != lastClockMinute) {
       lastClockMinute = minuteNow;
 
-      if (metarCache[currentAirport].length()) {
+      if (!displayAsleep && metarCache[currentAirport].length()) {
         JsonDocument doc;
 
         if (!deserializeJson(

@@ -10,12 +10,13 @@ METAR Mini cycles through your selected airports, presenting current reported we
 
 ## Features
 
-- Up to 20 airports; automatic rotation every 3–30 seconds (default 5).
+- Up to 20 rotation slots, including repeated airports. Automatic rotation every 3–30 seconds (default 5).
 - Color-coded flight categories: VFR green, MVFR blue, IFR red, LIFR magenta.
-- Wind, clouds, visibility, altimeter, temperature/dew point, reported weather and runway identifiers.
+- Wind, clouds, visibility, altimeter, temperature/dew point, estimated density altitude, reported weather and runway identifiers.
 - Automatic runway lookup, filtering and manual runway entry; green highlight for the runway end with the greatest calculated positive headwind.
 - Local clock and local or UTC METAR observation time; 12/24-hour clock; Fahrenheit or Celsius.
 - Touchscreen navigation and password-free local setup portal.
+- Manual or light-sensor brightness, display inversion, black or white background, and scheduled screen sleep.
 - Saved settings and cached runway data; METAR requests approximately every five minutes in normal operation.
 
 ## Hardware
@@ -33,7 +34,7 @@ No external weather sensor or additional wiring is required. Other CYD display-c
 
 ## Installation and operation
 
-1. Follow [Installation and compilation](docs/INSTALLATION.md) to install Arduino IDE dependencies, configure TFT_eSPI and upload the sketch.
+1. Use the [browser installer](https://ronearp.github.io/Metar-Mini/) or follow [Installation and compilation](docs/INSTALLATION.md) to upload with Arduino IDE.
 2. On first boot, connect to `METAR-Setup` from your phone (no password), and open `http://192.168.4.1/`.
 3. Enter airport IDs, select your Wi-Fi network, enter its password, and choose your preferences. Save and restart.
 4. See [Operating guide](docs/USER_GUIDE.md) for runway settings and touchscreen navigation.
@@ -53,7 +54,7 @@ The project author's preferred angled desktop enclosure is available from [Maker
 - METAR observations: [NOAA Aviation Weather Center](https://aviationweather.gov/data/api/).
 - Runway data: [OurAirports](https://ourairports.com/data/).
 - Libraries: [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI), [ArduinoJson](https://arduinojson.org/), [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen), and [Arduino ESP32](https://github.com/espressif/arduino-esp32).
-- Developed by Ron Earp with AI-assisted programming and documentation using ChatGPT.
+- Developed by Ron Earp and ChatGPT, with contributions by Chip Flemming.
 
 ## Important aviation and security limitations
 
